@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import sqlite3 from 'sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Database } from '#lib/server/database/client.ts';
 import { GameRepository } from '#lib/server/database/repository/game.repository.ts';
 import { parseCatalog, parseCatalogEntry, toCatalogEntry, type CatalogEntry } from './catalogEntry';
-import { CatalogSync, fetchCatalog } from './catalogSync';
+import { CatalogSync, fetchCatalog, MAX_TIMER_MS } from './catalogSync';
 import { BUILTIN_TEMPLATES } from './catalog';
 
 const entry: CatalogEntry = {
@@ -155,5 +155,24 @@ describe('syncCatalog', () => {
 		const result = await new CatalogSync(games, 'https://x', offline).run();
 		expect(result.error).toMatch(/ENOTFOUND/);
 		expect(await games.listTemplates(false)).toHaveLength(BUILTIN_TEMPLATES.length);
+	});
+
+	it('never asks for a timer longer than Node supports, which would run all the time', async () => {
+		const games = await repository();
+		const offline = (async () => {
+			throw new Error('offline');
+		}) as unknown as typeof fetch;
+		const timers = vi.spyOn(globalThis, 'setInterval');
+		vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		try {
+			new CatalogSync(games, 'https://x', offline).start(24 * 30);
+			new CatalogSync(games, 'https://x', offline).start(NaN);
+			expect(timers).toHaveBeenCalledTimes(1);
+			expect(timers.mock.calls[0][1]).toBe(MAX_TIMER_MS);
+			clearInterval(timers.mock.results[0].value);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 });

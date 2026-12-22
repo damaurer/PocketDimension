@@ -13,7 +13,7 @@
 	const memory = $derived(
 		data.template.memoryMb
 			? data.template.memoryMb >= 1024
-				? `${data.template.memoryMb / 1024} GB`
+				? `${Number((data.template.memoryMb / 1024).toFixed(1))} GB`
 				: `${data.template.memoryMb} MB`
 			: null
 	);

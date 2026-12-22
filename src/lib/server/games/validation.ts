@@ -208,7 +208,10 @@ export function validateServerEnv(
 ): Result<Record<string, string>> {
 	const env: Record<string, string> = {};
 	for (const definition of definitions) {
-		const value = (values[definition.key] ?? '').trim() || definition.default || '';
+		// The form shows the default, so a field sent empty was cleared on purpose and
+		// stays empty; the default only stands in for a field that was not sent.
+		const submitted = values[definition.key];
+		const value = submitted === undefined ? (definition.default ?? '') : submitted.trim();
 
 		if (definition.required && !value) {
 			return { error: `${definition.label} is required.` };

@@ -5,13 +5,42 @@ import type {
 	GameServerRecord
 } from '#lib/server/database/repository/game.repository.ts';
 import { isNotModified, type ContainerClient } from '#lib/server/docker/api/container.client.ts';
-import type { GameServerView, GameTemplate, Protocol } from '#lib/games/types.ts';
+import type { GameServerView, GameTemplate, Protocol, TemplatePort } from '#lib/games/types.ts';
 import { allocatePortOffset, portKey } from '#lib/server/games/validation.ts';
 import { config } from '#lib/server/config.ts';
 
 export const SERVER_LABEL = 'pocketdimension.server';
 const OWNER_LABEL = 'pocketdimension.owner';
 const TEMPLATE_LABEL = 'pocketdimension.template';
+/** The ports the container was created with; the game's ports may be edited later. */
+const PORTS_LABEL = 'pocketdimension.ports';
+
+type ServerPort = GameServerView['ports'][number];
+
+/** Reads the ports noted on a container; undefined for containers created before the label existed. */
+export function portsFromLabels(
+	labels: Record<string, string> | undefined
+): ServerPort[] | undefined {
+	try {
+		const ports: unknown = JSON.parse(labels?.[PORTS_LABEL] ?? '');
+		if (!Array.isArray(ports)) return undefined;
+		return ports.map((port: ServerPort) => {
+			if (!Number.isInteger(port.host) || !['tcp', 'udp'].includes(port.protocol)) {
+				throw new Error('invalid port');
+			}
+			return {
+				host: port.host,
+				protocol: port.protocol,
+				label: typeof port.label === 'string' ? port.label : undefined
+			};
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+const hostPorts = (ports: TemplatePort[], offset: number): ServerPort[] =>
+	ports.map((p) => ({ host: p.container + offset, protocol: p.protocol, label: p.label }));
 
 export class ServerLimitError extends Error {}
 export class NoFreePortsError extends Error {}
@@ -130,6 +159,15 @@ export class ServerManager {
 			}
 
 			if (!server.containerId) {
+				// The app may have stopped after creating the container, before saving its id.
+				const orphan = await this.findContainerOf(id);
+				if (orphan) {
+					await this.games.setServerContainer(id, orphan);
+					server.containerId = orphan;
+				}
+			}
+
+			if (!server.containerId) {
 				await this.games.setServerStatus(id, 'pulling');
 				await this.pullOrUseLocal(template.image);
 
@@ -175,6 +213,15 @@ export class ServerManager {
 			if ((e as { statusCode?: number })?.statusCode === 404) return false;
 			throw e;
 		}
+	}
+
+	/** The container labelled as this server's, whatever the database knows about it. */
+	private async findContainerOf(serverId: number): Promise<string | undefined> {
+		const containers = await this.docker.listContainers({
+			all: true,
+			filters: { label: [`${SERVER_LABEL}=${serverId}`] }
+		});
+		return containers.find((c) => c.Labels?.[SERVER_LABEL] === String(serverId))?.Id;
 	}
 
 	/** Pulls the newest image; falls back to a local copy when the registry is unreachable or rate limited. */
@@ -224,7 +271,8 @@ export class ServerManager {
 			Labels: {
 				[SERVER_LABEL]: String(server.id),
 				[OWNER_LABEL]: String(server.ownerId),
-				[TEMPLATE_LABEL]: template.slug
+				[TEMPLATE_LABEL]: template.slug,
+				[PORTS_LABEL]: JSON.stringify(hostPorts(template.ports, server.portOffset))
 			},
 			HostConfig: {
 				PortBindings: bindings,
@@ -262,7 +310,9 @@ export class ServerManager {
 	/** Removes the container and the server's data volumes. */
 	async remove(server: GameServerRecord): Promise<void> {
 		const template = await this.games.findTemplateById(server.templateId);
-		await this.removeDockerResources(server.id, server.containerId, template?.volumes.length ?? 0);
+		// Also finds a container whose id never reached the database.
+		const containerId = server.containerId ?? (await this.findContainerOf(server.id)) ?? null;
+		await this.removeDockerResources(server.id, containerId, template?.volumes.length ?? 0);
 		await this.games.deleteServer(server.id);
 	}
 
@@ -275,10 +325,25 @@ export class ServerManager {
 			if (e?.statusCode !== 404) throw e;
 		};
 		if (containerId) {
-			await this.docker.getContainer(containerId).remove({ force: true }).catch(ignoreMissing);
+			// `v` also removes volumes the image declares but the game does not list.
+			await this.docker
+				.getContainer(containerId)
+				.remove({ force: true, v: true })
+				.catch(ignoreMissing);
 		}
-		for (let index = 0; index < volumeCount; index++) {
-			await this.docker.getVolume(volumeName(serverId, index)).remove().catch(ignoreMissing);
+
+		const names = new Set<string>();
+		for (let index = 0; index < volumeCount; index++) names.add(volumeName(serverId, index));
+		// The game may have had more volumes when the server was created.
+		const own = new RegExp(`^${volumeName(serverId, 0).slice(0, -1)}\\d+$`);
+		const listed = await this.docker
+			.listVolumes({ filters: { name: [volumeName(serverId, 0).slice(0, -1)] } })
+			.catch(() => undefined);
+		for (const volume of listed?.Volumes ?? []) {
+			if (own.test(volume.Name)) names.add(volume.Name);
+		}
+		for (const name of names) {
+			await this.docker.getVolume(name).remove().catch(ignoreMissing);
 		}
 	}
 
@@ -298,16 +363,19 @@ export class ServerManager {
 		for (const server of servers) {
 			const template = await this.games.findTemplateById(server.templateId);
 			const container = byServer.get(server.id);
-			const ports = (template?.ports ?? []).map((p) => {
-				const published = container?.Ports.find(
-					(cp) => cp.PrivatePort === p.container && cp.Type === p.protocol && cp.PublicPort
-				);
-				return {
-					host: published?.PublicPort ?? p.container + server.portOffset,
-					protocol: p.protocol,
-					label: p.label
-				};
-			});
+			// The container keeps the ports it was created with when the game is edited later.
+			const ports =
+				portsFromLabels(container?.Labels) ??
+				(template?.ports ?? []).map((p) => {
+					const published = container?.Ports.find(
+						(cp) => cp.PrivatePort === p.container && cp.Type === p.protocol && cp.PublicPort
+					);
+					return {
+						host: published?.PublicPort ?? p.container + server.portOffset,
+						protocol: p.protocol,
+						label: p.label
+					};
+				});
 			views.push({
 				id: server.id,
 				name: server.name,

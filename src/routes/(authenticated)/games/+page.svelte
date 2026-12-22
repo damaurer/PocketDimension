@@ -21,7 +21,8 @@
 	);
 	const limitReached = $derived(data.maxServers !== null && data.serverCount >= data.maxServers);
 
-	const formatMemory = (mb: number) => (mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
+	const formatMemory = (mb: number) =>
+		mb >= 1024 ? `${Number((mb / 1024).toFixed(1))} GB` : `${mb} MB`;
 </script>
 
 <svelte:head>

@@ -120,6 +120,14 @@ describe('validateServerEnv', () => {
 		});
 	});
 
+	it('leaves a setting empty when the user cleared it', () => {
+		expect(validateServerEnv(definitions, { EULA: 'TRUE', NAME: ' ', PASS: '' })).toEqual({
+			value: { EULA: 'TRUE' }
+		});
+		const required = [{ key: 'NAME', label: 'Name', default: 'Server', required: true }];
+		expect(validateServerEnv(required, { NAME: '' }).error).toBeDefined();
+	});
+
 	it('rejects missing, invalid and multi-line values', () => {
 		expect(validateServerEnv(definitions, {}).error).toBeDefined();
 		expect(validateServerEnv(definitions, { EULA: 'FALSE' }).error).toBeDefined();
