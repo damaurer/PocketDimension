@@ -6,7 +6,7 @@ import { Database } from '#lib/server/database/client.ts';
 import { GameRepository } from '#lib/server/database/repository/game.repository.ts';
 import type { ContainerClient } from '#lib/server/docker/api/container.client.ts';
 import type { GameTemplateInput } from '#lib/games/types.ts';
-import { ServerManager } from './servers';
+import { portsFromLabels, SERVER_LABEL, ServerManager } from './servers';
 
 const game: GameTemplateInput = {
 	slug: 'test-game',
@@ -125,5 +125,122 @@ describe('ServerManager actions', () => {
 		const manager = new ServerManager(games, docker, {} as ContainerClient);
 
 		await expect(manager.views(await games.listServers())).rejects.toThrow('ENOENT');
+	});
+});
+
+/** A Docker that keeps containers and volumes in memory. */
+function memoryDocker(
+	containers: { Id: string; Labels: Record<string, string>; running?: boolean }[],
+	volumes: string[] = []
+) {
+	const removed: string[] = [];
+	const docker = {
+		listContainers: async () =>
+			containers.map((c) => ({ ...c, State: c.running ? 'running' : 'exited', Ports: [] })),
+		getContainer: (id: string) => {
+			const index = () => containers.findIndex((c) => c.Id === id);
+			const missing = () => Object.assign(new Error('no such container'), { statusCode: 404 });
+			return {
+				inspect: async () => {
+					if (index() < 0) throw missing();
+					return { HostConfig: {}, State: { Running: containers[index()].running === true } };
+				},
+				start: async () => {
+					containers[index()].running = true;
+				},
+				remove: async () => {
+					if (index() < 0) throw missing();
+					removed.push(id);
+					containers.splice(index(), 1);
+				}
+			};
+		},
+		listVolumes: async () => ({ Volumes: volumes.map((Name) => ({ Name })) }),
+		getVolume: (name: string) => ({
+			remove: async () => {
+				volumes.splice(volumes.indexOf(name), 1);
+			}
+		})
+	} as unknown as Docker;
+	return { docker, removed, volumes, containers };
+}
+
+describe('ServerManager and containers the database does not know', () => {
+	async function serverWithoutContainerId() {
+		const context = await setup();
+		const id = await context.games.createServer({
+			name: 'Interrupted',
+			ownerId: 1,
+			templateId: context.template.id,
+			portOffset: 0,
+			env: {}
+		});
+		return { ...context, id };
+	}
+
+	it('takes over the container of an interrupted creation instead of creating a second one', async () => {
+		const { games, id } = await serverWithoutContainerId();
+		const { docker, containers } = memoryDocker([
+			{ Id: 'other0other0', Labels: { [SERVER_LABEL]: '999' } },
+			{ Id: 'orphan0orphan', Labels: { [SERVER_LABEL]: String(id) } }
+		]);
+		const manager = new ServerManager(games, docker, {} as ContainerClient);
+
+		await manager.provision(id);
+
+		const server = (await games.findServer(id))!;
+		expect(server.containerId).toBe('orphan0orphan');
+		expect(server.status).toBe('ready');
+		expect(containers.find((c) => c.Id === 'orphan0orphan')!.running).toBe(true);
+	});
+
+	it('removes that container and every data volume when the server is deleted', async () => {
+		const { games, id } = await serverWithoutContainerId();
+		const { docker, removed, volumes } = memoryDocker(
+			[{ Id: 'orphan0orphan', Labels: { [SERVER_LABEL]: String(id) } }],
+			// The game has no volumes anymore, but had two when the server was created.
+			[
+				`pocketdimension-server-${id}-0`,
+				`pocketdimension-server-${id}-1`,
+				`pocketdimension-server-${id}0-0`
+			]
+		);
+		const manager = new ServerManager(games, docker, {} as ContainerClient);
+
+		await manager.remove((await games.findServer(id))!);
+
+		expect(removed).toEqual(['orphan0orphan']);
+		expect(volumes).toEqual([`pocketdimension-server-${id}0-0`]);
+		expect(await games.findServer(id)).toBeUndefined();
+	});
+});
+
+describe('ServerManager views', () => {
+	it('shows the ports a container was created with after the game was edited', async () => {
+		const { games, template, addServer } = await setup();
+		const id = await addServer('abc123abc123');
+		const { docker } = memoryDocker([
+			{
+				Id: 'abc123abc123',
+				Labels: {
+					[SERVER_LABEL]: String(id),
+					'pocketdimension.ports': JSON.stringify([{ host: 7787, protocol: 'udp', label: 'Game' }])
+				}
+			}
+		]);
+		await games.updateTemplate(template.id, {
+			...game,
+			ports: [{ container: 9000, protocol: 'tcp' }]
+		});
+		const manager = new ServerManager(games, docker, {} as ContainerClient);
+
+		const [view] = await manager.views(await games.listServers());
+		expect(view.ports).toEqual([{ host: 7787, protocol: 'udp', label: 'Game' }]);
+	});
+
+	it('ignores a missing or broken ports label', () => {
+		expect(portsFromLabels(undefined)).toBeUndefined();
+		expect(portsFromLabels({ 'pocketdimension.ports': '[{"host":"x"}]' })).toBeUndefined();
+		expect(portsFromLabels({ 'pocketdimension.ports': 'null' })).toBeUndefined();
 	});
 });

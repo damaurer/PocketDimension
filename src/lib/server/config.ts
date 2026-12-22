@@ -5,6 +5,18 @@ const MIN_SECRET_LENGTH = 32;
 const DEFAULT_CATALOG_URL =
 	'https://raw.githubusercontent.com/damaurer/PocketDimension/main/catalog/catalog.json';
 
+/** A whole number from the environment; unset, empty or invalid values give the fallback. */
+export function intEnv(value: string | undefined, fallback: number, min = 0): number {
+	const number = Number(value?.trim() || NaN);
+	return Number.isInteger(number) && number >= min ? number : fallback;
+}
+
+/** Hours between two runs; unset, empty or invalid values give the fallback. */
+export function hoursEnv(value: string | undefined, fallback: number): number {
+	const number = Number(value?.trim() || NaN);
+	return Number.isFinite(number) && number >= 0 ? number : fallback;
+}
+
 const isProduction = process.env.NODE_ENV === 'production';
 
 function resolveJwtSecret(): string {
@@ -41,7 +53,7 @@ export const config = {
 	schemaPath: process.env.DB_SCHEMA_PATH || 'database/initial.sql',
 	games: {
 		/** Servers a user without admin role may own. */
-		maxServersPerUser: Number(process.env.MAX_SERVERS_PER_USER ?? 2),
+		maxServersPerUser: intEnv(process.env.MAX_SERVERS_PER_USER, 2),
 		/** Host ports of a new server are the game's default ports shifted by a multiple of this. */
 		portOffsetStep: Number(process.env.PORT_OFFSET_STEP) || 10,
 		/** Host interface game ports are published on; empty = all interfaces. */
@@ -64,7 +76,7 @@ export const config = {
 		/** Shared game catalog fetched read-only; empty = only the games shipped with the app. */
 		url: process.env.CATALOG_URL ?? DEFAULT_CATALOG_URL,
 		/** Hours between automatic catalog updates; 0 = only when an admin asks. */
-		syncHours: Number(process.env.CATALOG_SYNC_HOURS ?? 24)
+		syncHours: hoursEnv(process.env.CATALOG_SYNC_HOURS, 24)
 	},
 	/** Login through an OpenID Connect provider such as Keycloak; off unless issuer and client id are set. */
 	oidc: {

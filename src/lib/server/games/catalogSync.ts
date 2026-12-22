@@ -7,6 +7,8 @@ import { parseCatalog } from './catalogEntry.ts';
 
 const TIMEOUT_MS = 15_000;
 const MAX_BYTES = 2 * 1024 * 1024;
+/** The longest delay a Node timer supports, about 24.8 days. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export interface CatalogSyncResult extends Partial<CatalogSyncCounts> {
 	at: string;
@@ -63,13 +65,14 @@ export class CatalogSync {
 
 	/** Syncs now and then every `hours`; 0 = only on request. Failed rounds are logged and retried next time. */
 	start(hours: number) {
-		if (!this.enabled || hours <= 0 || this.timer) return;
+		if (!this.enabled || !(hours > 0) || this.timer) return;
 		const round = () =>
 			this.run().then((result) => {
 				if (result.error) console.warn('Game catalog:', result.error);
 			});
 		void round();
-		this.timer = setInterval(round, hours * 60 * 60 * 1000);
+		// Node runs a timer with a longer delay every millisecond instead.
+		this.timer = setInterval(round, Math.min(hours * 60 * 60 * 1000, MAX_TIMER_MS));
 		this.timer.unref();
 	}
 
